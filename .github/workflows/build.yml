@@ -11,8 +11,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,14 +39,37 @@ jobs:
       - name: Verify Android SDK
         run: |
           set -euo pipefail
-          command -v sdkmanager
-          sdkmanager --version
-          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
-          test -x "$ANDROID_HOME/build-tools/35.0.0/aapt"
-          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
-      - name: Unit tests and lint
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_DIR" ]; then echo '::error::Android SDK directory not set'; exit 1; fi
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "SDK directory: $SDK_DIR"
+          SDKMANAGER="$(command -v sdkmanager)"
+          "$SDKMANAGER" --version
+          if [ ! -f "$SDK_DIR/platforms/android-35/android.jar" ] || [ ! -x "$SDK_DIR/build-tools/35.0.0/aapt" ] || [ ! -x "$SDK_DIR/build-tools/35.0.0/apksigner" ]; then
+            "$SDKMANAGER" --sdk_root="$SDK_DIR" 'platforms;android-35' 'build-tools;35.0.0'
+          fi
+          for f in platforms/android-35/android.jar build-tools/35.0.0/aapt build-tools/35.0.0/apksigner; do
+            if [ ! -f "$SDK_DIR/$f" ]; then echo "::error::Missing SDK component: $f"; exit 1; fi
+          done
+          echo "sdk.dir=$SDK_DIR" > project/local.properties
+          mkdir -p project/ci-logs
+          java -version
+          gradle --version
+      - name: Compile Kotlin and Room
         working-directory: project
-        run: gradle --no-daemon :app:testDebugUnitTest :app:lintRelease
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --console=plain --stacktrace :app:compileReleaseKotlin 2>&1 | tee ci-logs/01-compile.log
+      - name: Unit tests
+        working-directory: project
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --console=plain --stacktrace :app:testDebugUnitTest 2>&1 | tee ci-logs/02-tests.log
+      - name: Android lint
+        working-directory: project
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --console=plain --stacktrace :app:lintRelease 2>&1 | tee ci-logs/03-lint.log
       - name: Build non-debuggable signed APK
         working-directory: project
         env:
@@ -59,8 +82,11 @@ jobs:
           umask 077
           export LIFEOS_KEYSTORE="$RUNNER_TEMP/quality-of-life.jks"
           trap 'rm -f "$LIFEOS_KEYSTORE"' EXIT
-          if [ -n "$KEY_B64" ]; then
-            test -n "$LIFEOS_STORE_PASSWORD" && test -n "$LIFEOS_KEY_ALIAS" && test -n "$LIFEOS_KEY_PASSWORD"
+          if [ -n "$KEY_B64$LIFEOS_STORE_PASSWORD$LIFEOS_KEY_ALIAS$LIFEOS_KEY_PASSWORD" ]; then
+            if [ -z "$KEY_B64" ] || [ -z "$LIFEOS_STORE_PASSWORD" ] || [ -z "$LIFEOS_KEY_ALIAS" ] || [ -z "$LIFEOS_KEY_PASSWORD" ]; then
+              echo '::error::Incomplete signing secrets: all four are required.'
+              exit 1
+            fi
             printf '%s' "$KEY_B64" | base64 --decode > "$LIFEOS_KEYSTORE"
           else
             echo '::warning::Temporary signing key: suitable for testing only; future builds cannot update this installation. Configure stable signing secrets before real use.'
@@ -70,7 +96,7 @@ jobs:
             export LIFEOS_KEY_ALIAS=vault
             keytool -genkeypair -keystore "$LIFEOS_KEYSTORE" -storetype JKS -alias "$LIFEOS_KEY_ALIAS" -storepass "$LIFEOS_STORE_PASSWORD" -keypass "$LIFEOS_KEY_PASSWORD" -keyalg RSA -keysize 3072 -validity 10000 -dname 'CN=Quality of Life Test'
           fi
-          gradle --no-daemon :app:assembleRelease
+          gradle --no-daemon --console=plain --stacktrace :app:assembleRelease 2>&1 | tee ci-logs/04-build.log
       - name: Verify APK privacy allowlist and signature
         working-directory: project
         run: |
@@ -100,19 +126,3 @@ jobs:
           sha256sum Quality-of-Life-v0.3.apk > SHA256SUMS.txt
       - name: Upload APK
         uses: actions/upload-artifact@v4
-        with:
-          name: Quality-of-Life-APK
-          path: |
-            project/Quality-of-Life-v0.3.apk
-            project/SHA256SUMS.txt
-            project/permissions.txt
-          if-no-files-found: error
-          retention-days: 7
-      - name: Upload reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: Quality-of-Life-build-reports
-          path: project/app/build/reports/
-          if-no-files-found: ignore
-          retention-days: 7
