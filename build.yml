@@ -1,0 +1,108 @@
+name: Build Quality of Life APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['quality-of-life-src.zip', '.github/workflows/build.yml']
+permissions:
+  contents: read
+concurrency:
+  group: quality-of-life-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Extract source
+        run: |
+          test -f quality-of-life-src.zip
+          mkdir -p project
+          unzip -q quality-of-life-src.zip -d project
+          test -f project/settings.gradle.kts
+          test -f project/app/build.gradle.kts
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+          cache-disabled: true
+      - name: Android SDK
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Unit tests and lint
+        working-directory: project
+        run: gradle --no-daemon :app:testDebugUnitTest :app:lintRelease
+      - name: Build non-debuggable signed APK
+        working-directory: project
+        env:
+          KEY_B64: ${{ secrets.LIFEOS_KEYSTORE_B64 }}
+          LIFEOS_STORE_PASSWORD: ${{ secrets.LIFEOS_STORE_PASSWORD }}
+          LIFEOS_KEY_ALIAS: ${{ secrets.LIFEOS_KEY_ALIAS }}
+          LIFEOS_KEY_PASSWORD: ${{ secrets.LIFEOS_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export LIFEOS_KEYSTORE="$RUNNER_TEMP/quality-of-life.jks"
+          trap 'rm -f "$LIFEOS_KEYSTORE"' EXIT
+          if [ -n "$KEY_B64" ]; then
+            test -n "$LIFEOS_STORE_PASSWORD" && test -n "$LIFEOS_KEY_ALIAS" && test -n "$LIFEOS_KEY_PASSWORD"
+            printf '%s' "$KEY_B64" | base64 --decode > "$LIFEOS_KEYSTORE"
+          else
+            echo '::warning::Temporary signing key: suitable for testing only; future builds cannot update this installation. Configure stable signing secrets before real use.'
+            export LIFEOS_STORE_PASSWORD="$(openssl rand -hex 24)"
+            echo "::add-mask::$LIFEOS_STORE_PASSWORD"
+            export LIFEOS_KEY_PASSWORD="$LIFEOS_STORE_PASSWORD"
+            export LIFEOS_KEY_ALIAS=vault
+            keytool -genkeypair -keystore "$LIFEOS_KEYSTORE" -storetype JKS -alias "$LIFEOS_KEY_ALIAS" -storepass "$LIFEOS_STORE_PASSWORD" -keypass "$LIFEOS_KEY_PASSWORD" -keyalg RSA -keysize 3072 -validity 10000 -dname 'CN=Quality of Life Test'
+          fi
+          gradle --no-daemon :app:assembleRelease
+      - name: Verify APK privacy allowlist and signature
+        working-directory: project
+        run: |
+          set -euo pipefail
+          APK=app/build/outputs/apk/release/app-release.apk
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump permissions "$APK" > permissions.txt
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" > badging.txt
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump xmltree "$APK" AndroidManifest.xml > manifest.txt
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          allowed = {'android.permission.POST_NOTIFICATIONS', 'android.permission.SCHEDULE_EXACT_ALARM', 'android.permission.RECEIVE_BOOT_COMPLETED', 'id.lifeos.vault.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'}
+          actual = set(re.findall(r"uses-permission(?:-sdk-\d+)?: name='([^']+)'", Path('permissions.txt').read_text()))
+          print('APK permissions:', sorted(actual))
+          assert {'android.permission.POST_NOTIFICATIONS','android.permission.SCHEDULE_EXACT_ALARM','android.permission.RECEIVE_BOOT_COMPLETED'} <= actual, 'Permission list incomplete'
+          assert not actual-allowed, f'Unexpected permission(s): {actual-allowed}'
+          badging = Path('badging.txt').read_text()
+          assert "package: name='id.lifeos.vault'" in badging, 'Wrong package'
+          assert 'application-debuggable' not in badging, 'Debuggable APK rejected'
+          manifest = Path('manifest.txt').read_text()
+          assert re.search(r'android:allowBackup[^\n]*0x0\s*$', manifest, re.M), 'Backup not disabled'
+          assert 'android.intent.action.SEND' not in manifest, 'Share entry point rejected'
+          PY
+          cp "$APK" Quality-of-Life-v0.3.apk
+          sha256sum Quality-of-Life-v0.3.apk > SHA256SUMS.txt
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Quality-of-Life-APK
+          path: |
+            project/Quality-of-Life-v0.3.apk
+            project/SHA256SUMS.txt
+            project/permissions.txt
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Quality-of-Life-build-reports
+          path: project/app/build/reports/
+          if-no-files-found: ignore
+          retention-days: 7
